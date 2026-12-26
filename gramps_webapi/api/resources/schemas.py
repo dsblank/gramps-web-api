@@ -2160,7 +2160,14 @@ class UndoTransactionSchema(_Base):
     )
     changes = fields.List(
         fields.Raw(),
-        metadata={"description": "List of individual object changes."},
+        metadata={
+            "description": "List of individual object changes. Empty in lists of transactions if there are too many."
+        },
+    )
+    change_count = fields.Int(
+        metadata={
+            "description": "Number of changes, including those to references. 0 if they were not recorded."
+        },
     )
 
 

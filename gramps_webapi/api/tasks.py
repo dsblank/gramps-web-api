@@ -26,13 +26,13 @@ import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
 import sqlalchemy as sa
 from celery import Task, shared_task
 from celery.result import AsyncResult
 from flask import current_app, jsonify
-from gramps.gen.db import DbTxn
+from gramps.gen.db import TXNADD, TXNDEL, DbTxn
 from gramps.gen.db.base import DbReadBase
 from gramps.gen.errors import HandleError
 from gramps.gen.lib.json_utils import object_to_dict
@@ -44,6 +44,7 @@ from gramps_webapi.api.search.indexer import SearchIndexer
 from ..auth import TaskTree, get_owner_emails, user_db
 from ..const import GRAMPS_OBJECT_PLURAL
 from ..i18n import get_translation
+from ..undodb import MAX_LISTED_CHANGES, LightTxn
 from ..undodb import migrate as migrate_undodb
 from ..util.task_state import (
     LOCK_BACKUP,
@@ -496,14 +497,16 @@ def import_file(
             tree=tree, view_private=True, readonly=False, user_id=user_id
         )
         try:
-            messages = run_import(
-                db_handle=db_handle,
-                file_name=file_name,
-                extension=extension.lower(),
-                delete=delete,
-                task=self,
-                progress_cb=progress_callback_count(title="Importing..."),
-            )
+            # so that the import can be undone
+            with db_handle.undodb.recorded_batch():
+                messages = run_import(
+                    db_handle=db_handle,
+                    file_name=file_name,
+                    extension=extension.lower(),
+                    delete=delete,
+                    task=self,
+                    progress_cb=progress_callback_count(title="Importing..."),
+                )
         finally:
             close_db(db_handle)
     finally:
@@ -1084,6 +1087,97 @@ def apply_transactions(
     return trans_dict
 
 
+def find_undo_conflicts(
+    db_handle: DbReadBase, transaction_id: int
+) -> Iterator[tuple[int, dict | None]]:
+    """Yield, for each object of a transaction, its count and any conflict.
+
+    Undoing is safe if each object still is as the transaction left it, so only
+    the last change to each object matters.
+    """
+    seen: set[tuple[str, str]] = set()
+    for change in db_handle.undodb.iter_changes(transaction_id):
+        class_name, handle = change["obj_class"], change["obj_handle"]
+        if (class_name, handle) in seen:
+            continue
+        seen.add((class_name, handle))
+        conflict = None
+        if not old_unchanged(db_handle, class_name, handle, change["new_data"]):
+            deleted = change["trans_type"] == TXNDEL
+            conflict = {
+                "object_class": class_name,
+                "handle": handle,
+                "conflict_type": "object_exists" if deleted else "object_changed",
+                "description": (
+                    f"Cannot undo delete: object with handle {handle} already exists"
+                    if deleted
+                    else f"Object {class_name} with handle {handle} has been modified since the original transaction"
+                ),
+            }
+        yield len(seen), conflict
+
+
+@shared_task(bind=True)
+def undo_transaction(
+    self, tree: str, user_id: str, transaction_id: int, force: bool, message: str
+) -> list[dict]:
+    """Undo a transaction from the history, updating search indices as needed.
+
+    The changes are read from the history in chunks, as there can be hundreds
+    of thousands after an import. Returns the objects changed, or an empty list
+    if there are too many.
+    """
+    db_handle = get_db_outside_request(
+        tree=tree, view_private=True, readonly=False, user_id=user_id
+    )
+    undodb = db_handle.undodb
+    people_new = 0
+    media_changed = False
+    done: list[dict] = []
+    try:
+        for change in undodb.iter_changes(transaction_id, data=False):
+            if change["obj_class"] == "Person":
+                people_new += {TXNADD: -1, TXNDEL: 1}.get(change["trans_type"], 0)
+            media_changed = media_changed or change["obj_class"] == "Media"
+        check_quota_people(to_add=people_new, tree=tree, user_id=user_id)
+        if not force and any(
+            conflict for _, conflict in find_undo_conflicts(db_handle, transaction_id)
+        ):
+            # as in process_transactions, a rejection is the client's error
+            abort_with_message(400, "Object has changed")
+        with undodb.recorded_batch(), LightTxn(message, db_handle) as trans:
+            for change in undodb.iter_changes(transaction_id):
+                class_name, handle = change["obj_class"], change["obj_handle"]
+                trans_type = change["trans_type"]
+                if trans_type == TXNADD:
+                    handle_delete(trans, class_name, handle)
+                    if (
+                        class_name == "Person"
+                        and handle == db_handle.get_default_handle()
+                    ):
+                        db_handle.set_default_person_handle(None)
+                else:
+                    obj = gramps_object_from_dict(change["old_data"])
+                    handle_commit(trans, class_name, obj)
+                done.append(
+                    {
+                        "type": {TXNADD: "delete", TXNDEL: "add"}.get(
+                            trans_type, "update"
+                        ),
+                        "_class": class_name,
+                        "handle": handle,
+                    }
+                )
+    finally:
+        close_db(db_handle)
+    if people_new:
+        update_usage_people(tree=tree, user_id=user_id)
+    if media_changed:
+        run_task(update_media_usage_task, tree=tree, user_id=user_id)
+    update_search_indices_from_transaction(trans_dict=done, tree=tree, user_id=user_id)
+    return done if len(done) <= MAX_LISTED_CHANGES else []
+
+
 def handle_delete(trans: DbTxn, class_name: str, handle: str) -> None:
     """Handle a delete action."""
     del_func = trans.db.method("remove_%s", class_name)
@@ -1135,12 +1229,14 @@ def _index_objects(
     object after the failing one would silently stay out of the index.
     """
     objects = dict.fromkeys((item["handle"], item["_class"]) for item in trans_dict)
+    # deleted together, as undoing an import deletes thousands of objects
+    deleted: list[str] = []
     for handle, class_name in objects:
         try:
             if db_handle.method("has_%s_handle", class_name)(handle):
                 indexer.add_or_update_object(handle, db_handle, class_name)
             else:
-                indexer.delete_object(handle, class_name)
+                deleted.append(handle)
         except Exception:
             # handle and class name are identifiers rather than tree data,
             # so they are safe to log and are needed to find the object.
@@ -1149,6 +1245,15 @@ def _index_objects(
                 "Failed to update search index for %s %s",
                 class_name,
                 handle,
+                exc_info=True,
+            )
+    if deleted:
+        try:
+            indexer.delete_objects(deleted)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Failed to remove %s objects from the search index",
+                len(deleted),
                 exc_info=True,
             )
 

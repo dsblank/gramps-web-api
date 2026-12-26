@@ -24,8 +24,10 @@
 from __future__ import annotations
 
 import pickle
+import tempfile
 from collections import defaultdict
 from contextlib import contextmanager
+from itertools import islice
 from time import time_ns
 from typing import Any
 
@@ -51,6 +53,7 @@ from sqlalchemy import (
     Text,
     and_,
     create_engine,
+    insert,
     inspect,
     or_,
     select,
@@ -74,6 +77,66 @@ _ = glocale.translation.gettext
 # parameters, so this stays clear of both SQLite's expression depth limit and
 # the 999 parameter limit of SQLite versions before 3.32.
 CHANGES_QUERY_CHUNK_SIZE = 200
+
+# changes of a recorded batch transaction written at a time
+TOUCHED_CHUNK_SIZE = 1000
+
+# transactions with more changes are listed without them, as every client that
+# follows the history would otherwise download them all
+MAX_LISTED_CHANGES = 5000
+
+
+class TouchedObjects:
+    """The first state of each object touched by a transaction.
+
+    The states are kept in a temporary file, so that memory use hardly grows
+    with the number of objects: the server also serves other trees.
+    """
+
+    def __init__(self) -> None:
+        self._index: dict[tuple[int, str], tuple[int, int] | None] = {}
+        self._file = tempfile.SpooledTemporaryFile(max_size=2**20)
+
+    def add(self, obj_key: int, handle: str, old_data) -> None:
+        """Remember the state of an object, unless it was touched before."""
+        if (obj_key, handle) in self._index:
+            return
+        if old_data is None:
+            self._index[(obj_key, handle)] = None
+            return
+        data = data_to_string(old_data).encode()
+        self._file.seek(0, 2)
+        self._index[(obj_key, handle)] = (self._file.tell(), len(data))
+        self._file.write(data)
+
+    def __len__(self) -> int:
+        return len(self._index)
+
+    def __iter__(self):
+        """Yield (object key, handle, first state as JSON or None)."""
+        for (obj_key, handle), place in self._index.items():
+            if place is None:
+                yield obj_key, handle, None
+            else:
+                self._file.seek(place[0])
+                yield obj_key, handle, self._file.read(place[1]).decode()
+
+    def close(self) -> None:
+        """Delete the temporary file."""
+        self._file.close()
+
+
+class LightTxn(DbTxn):
+    """A transaction that keeps only which objects it changed.
+
+    To be used within `DbUndoSQL.recorded_batch`. Unlike a batch transaction,
+    it keeps derived data such as the list of surnames up to date.
+    """
+
+    def add(self, obj_type, trans_type, handle, old_data, new_data):
+        """Note a change instead of keeping its data."""
+        if obj_type != REFERENCE_KEY:
+            self.commitdb.touch(obj_type, handle, old_data)
 
 
 def string_to_data_or_list(string: str):
@@ -186,6 +249,13 @@ class Transaction(Base):
 
     connection = relationship("Connection", back_populates="transactions")
 
+    @property
+    def change_count(self) -> int:
+        """Number of changes, including those to references."""
+        if self.first is None or self.last is None:
+            return 0
+        return self.last - self.first + 1
+
     def _to_dict(self, changes: list[dict[str, Any]]):
         """Return a dict representation of the transaction."""
         return {
@@ -196,6 +266,7 @@ class Transaction(Base):
             "last": self.last,
             "undo": bool(self.undo),
             "timestamp": self.timestamp / 1e9,
+            "change_count": self.change_count,
             "changes": changes,
         }
 
@@ -317,11 +388,81 @@ class DbUndoSQL(DbUndo):
         # changes of the open transaction by ID, only written on commit, as
         # the undo DB is not notified when a transaction is aborted
         self._pending: dict[int, dict[str, Any]] = {}
+        # objects touched by the open transaction, within `recorded_batch`
+        self._touched: TouchedObjects | None = None
         # highest change ID of this connection, once known
         self._last_id: int | None = None
         # verify pooled connections on checkout, as idle ones can be dropped
         # server-side between operations on this engine
         self.engine = create_engine(dburl, pool_pre_ping=True)
+
+    @contextmanager
+    def recorded_batch(self):
+        """Record the changes of batch transactions, so they can be undone.
+
+        Gramps' importers use batch transactions, which skip the undo history.
+        Running them as ordinary ones would record every save, and an importer
+        saves most objects several times: slow, and gigabytes of memory for a
+        large file. Within this context only the first state of each object is
+        kept, and the last one is read from the database on commit. That gives
+        one change per object. Reference changes are left out, as undoing an
+        object restores its references.
+        """
+        db = self.db
+        commit_base, do_remove = db._commit_base, db._do_remove
+        self._touched = TouchedObjects()
+
+        def _commit_base(obj, obj_key, trans, change_time):
+            old_data = commit_base(obj, obj_key, trans, change_time)
+            if trans.batch:
+                self.touch(obj_key, obj.handle, old_data)
+            return old_data
+
+        def _do_remove(handle, transaction, obj_key):
+            if transaction.batch and handle and db._has_handle(obj_key, handle):
+                self.touch(obj_key, handle, db._get_raw_data(obj_key, handle))
+            return do_remove(handle, transaction, obj_key)
+
+        db._commit_base, db._do_remove = _commit_base, _do_remove
+        try:
+            yield
+        finally:
+            del db._commit_base, db._do_remove
+            self._touched.close()
+            self._touched = None
+
+    def touch(self, obj_key: int, handle: str, old_data) -> None:
+        """Remember the state of an object before its first change."""
+        assert self._touched is not None, "only within recorded_batch"
+        self._touched.add(obj_key, handle, old_data)
+
+    def _touched_changes(self, touched: TouchedObjects):
+        """Yield the fields of the change to each touched object.
+
+        One added and deleted again, or left as it was, has none.
+        """
+        for obj_key, handle, old_json in touched:
+            if self.db._has_handle(obj_key, handle):
+                new_json = data_to_string(self.db._get_raw_data(obj_key, handle))
+            else:
+                new_json = None
+            if old_json == new_json:
+                continue
+            if old_json is None:
+                trans_type = TXNADD
+            elif new_json is None:
+                trans_type = TXNDEL
+            else:
+                trans_type = TXNUPD
+            yield {
+                "obj_class": KEY_TO_CLASS_MAP[obj_key],
+                "trans_type": trans_type,
+                "obj_handle": handle,
+                "ref_handle": None,
+                "old_json": old_json,
+                "new_json": new_json,
+                "timestamp": time_ns(),
+            }
 
     @contextmanager
     def session_scope(self):
@@ -458,11 +599,32 @@ class DbUndoSQL(DbUndo):
         }
         self._pending.clear()
         connection_id = self.connection_id  # outside session to prevent lock error
+        touched = None
+        if self._touched:
+            touched, self._touched = self._touched, TouchedObjects()
+            start = len(self)
         with self.session_scope() as session:
             session.add_all(
                 Change(connection_id=connection_id, id=change_id, **fields)
                 for change_id, fields in sorted(changes.items())
             )
+            if touched:
+                # inserted in chunks, so that they are never all in memory
+                next_id = start + 1
+                rows = self._touched_changes(touched)
+                while chunk := list(islice(rows, TOUCHED_CHUNK_SIZE)):
+                    session.execute(
+                        insert(Change),
+                        [
+                            {"connection_id": connection_id, "id": next_id + n, **row}
+                            for n, row in enumerate(chunk)
+                        ],
+                    )
+                    next_id += len(chunk)
+                if next_id > start + 1:
+                    first, last = start + 1, next_id - 1
+                    transaction.first, transaction.last = first - 1, last - 1
+                    self._last_id = last
             new_transaction = Transaction(
                 connection_id=connection_id,
                 description=msg,
@@ -808,11 +970,58 @@ class DbUndoSQLWeb(DbUndoSQL):
             if page and pagesize:
                 query = query.limit(pagesize).offset((page - 1) * pagesize)
             transactions = query.options(contains_eager(Transaction.connection)).all()
-            changes = _get_changes(session, transactions, old_data, new_data)
+            listed = [t for t in transactions if t.change_count <= MAX_LISTED_CHANGES]
+            changes = _get_changes(session, listed, old_data, new_data)
             return [
-                transaction._to_dict(changes[transaction.id])
+                transaction._to_dict(changes.get(transaction.id, []))
                 for transaction in transactions
             ], count
+
+    def has_transaction(self, transaction_id: int) -> bool:
+        """Return whether this tree's history has the transaction."""
+        with self.session_scope() as session:
+            query = self._transactions_query(session)
+            return query.filter(Transaction.id == transaction_id).first() is not None
+
+    def iter_changes(self, transaction_id: int, data: bool = True):
+        """Yield the object changes of a transaction, last one first.
+
+        They are read in chunks, so that they are never all in memory.
+        Changes to references are left out.
+        """
+        with self.session_scope() as session:
+            transaction = (
+                self._transactions_query(session)
+                .filter(Transaction.id == transaction_id)
+                .scalar()
+            )
+            if transaction is None:
+                return
+            connection_id, first = transaction.connection_id, transaction.first
+            before = None if transaction.last is None else transaction.last + 1
+        while True:
+            with self.session_scope() as session:
+                query = session.query(Change).filter(
+                    Change.connection_id == connection_id,
+                    Change.obj_class != str(REFERENCE_KEY),
+                )
+                if first is not None:
+                    query = query.filter(Change.id >= first)
+                if before is not None:
+                    query = query.filter(Change.id < before)
+                rows = [
+                    (change.id, change._to_dict(old_data=data, new_data=data))
+                    for change in query.options(
+                        defer(Change.old_data), defer(Change.new_data)
+                    )
+                    .order_by(Change.id.desc())
+                    .limit(TOUCHED_CHUNK_SIZE)
+                ]
+            if not rows:
+                return
+            before = rows[-1][0]
+            for _id, change in rows:
+                yield change
 
     def get_transaction(
         self,

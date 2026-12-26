@@ -298,8 +298,16 @@ class SearchIndexer:
         References to it from other objects stay, but lead nowhere: a
         reference only counts if its target is in the index.
         """
-        with self._transaction() as conn:
-            self._delete(conn, [handle])
+        self.delete_objects([handle])
+
+    def delete_objects(self, handles: List[str]) -> None:
+        """Delete objects from the index.
+
+        In short transactions, as trees share the index database.
+        """
+        for start in range(0, len(handles), _DELETE_BATCH_SIZE):
+            with self._transaction() as conn:
+                self._delete(conn, handles[start : start + _DELETE_BATCH_SIZE])
 
     def add_or_update_object(
         self, handle: str, db_handle: DbReadBase, class_name: str

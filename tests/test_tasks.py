@@ -88,7 +88,7 @@ def test_index_objects_follows_the_database_not_the_record_type():
         db_handle,
     )
 
-    indexer.delete_object.assert_called_once_with("aaaa1111", "Person")
+    indexer.delete_objects.assert_called_once_with(["aaaa1111"])
     # each object once, in order of first appearance
     assert [call.args for call in indexer.add_or_update_object.call_args_list] == [
         ("bbbb2222", db_handle, "Event"),
