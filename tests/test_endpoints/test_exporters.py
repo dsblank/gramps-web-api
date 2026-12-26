@@ -959,6 +959,89 @@ class TestExportersFileRules(unittest.TestCase):
         exported = self._import(rv.data)
         self.assertEqual(set(exported.iter_place_handles()), expected)
 
+    def test_functions_with_env(self):
+        """A filter's GOQL can use functions and `env` together, on GET and
+        in the job, and behind the privacy filter."""
+        full = self._import(self._get("").data)
+        expected = set()
+        queue = ["GNUJQCL9MD64AM56OH"]
+        while queue:
+            person = full.get_person_from_handle(queue.pop())
+            for family in person.get_family_handle_list():
+                for ref in full.get_family_from_handle(family).get_child_ref_list():
+                    if ref.ref not in expected:
+                        expected.add(ref.ref)
+                        queue.append(ref.ref)
+        self.assertGreater(len(expected), 1)
+        query = (
+            "person_rules="
+            + _rules(_goql("handle in descendants(handle=Env.HOME_PERSON)"))
+            + "&env="
+            + quote(json.dumps({"HOME_PERSON": "GNUJQCL9MD64AM56OH"}))
+        )
+        rv = self._get(query)
+        self.assertEqual(rv.status_code, 200)
+        self.assertEqual({h.decode() for h in _person_handles(rv.data)}, expected)
+        header = fetch_header(self.client)
+        rv = self.client.post(
+            f"{TEST_URL}gramps/file?compress=0&{query}", headers=header
+        )
+        self.assertEqual(rv.status_code, 201)
+        rv = self.client.get(rv.json["url"], headers=header)
+        self.assertEqual({h.decode() for h in _person_handles(rv.data)}, expected)
+        rv = self._get(query + "&private=true")
+        self.assertEqual(rv.status_code, 200)
+        exported = {h.decode() for h in _person_handles(rv.data)}
+        self.assertTrue(exported)
+        self.assertLessEqual(exported, expected)
+
+    def test_place_rules_everything_inside(self):
+        """A place and everything inside it, at any depth."""
+        full = self._import(self._get("").data)
+        parents = {
+            place.handle: {ref.ref for ref in place.placeref_list}
+            for place in full.iter_places()
+        }
+
+        def enclosing(handle: str) -> set[str]:
+            found: set[str] = set()
+            queue = [handle]
+            while queue:
+                for parent in parents[queue.pop()] - found:
+                    found.add(parent)
+                    queue.append(parent)
+            return found
+
+        top = max(
+            (h for h in parents if not parents[h]),
+            key=lambda h: sum(h in enclosing(other) for other in parents),
+        )
+        inside = {h for h in parents if top in enclosing(h)}
+        self.assertGreater(len(inside), 1)
+        expected = {top} | inside
+        for handle in inside:
+            expected |= enclosing(handle)
+        rules = _rules(
+            _goql("handle == Env.PLACE or handle in enclosed_by(handle=Env.PLACE)")
+        )
+        env = quote(json.dumps({"PLACE": top}))
+        rv = self._get(f"place_rules={rules}&env={env}")
+        self.assertEqual(rv.status_code, 200)
+        exported = self._import(rv.data)
+        self.assertEqual(set(exported.iter_place_handles()), expected)
+
+    def test_function_error(self):
+        """A function that goes past its limit when the filter runs is a 422."""
+        query = "person_rules=" + _rules(
+            _goql("handle in descendants(gramps_id='I0044')")
+        )
+        with patch("gramps_webapi.api.resources.query_functions.MAX_READS", 0):
+            rv = self._get(query)
+        self.assertEqual(
+            self._error(rv, 422)["message"],
+            "Filter person_rules could not be evaluated",
+        )
+
     def test_place_rules_none_match(self):
         """A filter that matches no place exports nothing, not everything."""
         rv = self._get("place_rules=" + _rules(_goql("gramps_id == 'none'")))
